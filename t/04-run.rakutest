@@ -1,0 +1,102 @@
+use Test;
+use lib $?FILE.IO.parent.add("lib").Str;
+need Configuration;
+use ServerConfig;
+
+my $dir = $*TMPDIR.add: "configuration-test-$*PID-{ (^1_000_000).pick }";
+$dir.mkdir;
+END { if $dir { .unlink for $dir.dir; $dir.rmdir } }
+
+sub content($a) { "use ServerConfig; config \{ .a = $a }" }
+sub wait-for(&cond) { for ^100 { return True if cond; sleep .1 }; False }
+
+# default file
+{
+  my $home = $dir.add: "prog.rakuconfig";
+  $home.spurt: content 7;
+  temp %*ENV<HOME>   = $dir.Str;
+  my $*PROGRAM-NAME  = "not-here/prog.raku";
+  is Configuration.default-file, $home, "finds the file on HOME";
+  $home.unlink;
+  lives-ok { Configuration.default-file }, "no file at all";
+}
+
+# set-config / single-config-run
+{
+  set-config { config { .a = 9 } };
+  is get-config.a, 9, "get-config after set-config";
+  set-config { config { .a = 10 } };
+  is get-config.a, 10, "get-config after another set-config";
+  my $file = $dir.add("single.rakuconfig");
+  $file.spurt: content 11;
+  set-config Callable;
+  is single-config-run(:file($file.Str)).a, 11, "single-config-run with a Str";
+  is get-config.a, 11, "get-config after single-config-run";
+}
+
+# the exported builder classes can be used as types
+{
+  my $file = $dir.add("typed.rakuconfig");
+  for <ConfigClass ServerConfigBuilder ServerConfig> -> $type {
+    $file.spurt: "use ServerConfig; config -> $type \$_ \{ .a = 12 }";
+    is single-config-run(:$file).a, 12, "config block typed as $type";
+  }
+}
+
+# watch
+{
+  my $file = $dir.add: "watch.rakuconfig";
+  my (@early, @got, @hosts);
+  config-supply(*.a).tap: { @early.push: $_ };
+  (config-run :$file, :watch).tap: { @got.push: .a };
+  config-supply(*.hosts).tap: { @hosts.push: $_ };
+  is-deeply @got, [1], "default values when the file doesn't exist";
+
+  $file.spurt: content 2;
+  ok wait-for({ @got.tail == 2 }), "file created after starting to watch";
+
+  single-config-run;
+  for 3, 4 -> $a {
+    my $tmp = $dir.add: "tmp";
+    $tmp.spurt: content $a;
+    $tmp.rename: $file;
+    ok wait-for({ @got.tail == $a }), "file replaced ($a)";
+  }
+  is get-config.a, 4, "get-config is updated even after single-config-run";
+
+  $file.spurt: content(4) ~ " # same";
+  sleep .5;
+  $file.spurt: content 5;
+  ok wait-for({ @got.tail == 5 }), "file changed";
+  is-deeply @got, [1 .. 5], "emits only when something changes";
+  is-deeply @early, [1 .. 5], "config-supply called before config-run";
+  is @hosts.elems, 1, "config-supply doesn't emit for a list that didn't change";
+
+  $file.unlink;
+  sleep .1;
+  $file.spurt: content 6;
+  ok wait-for({ @got.tail == 6 }), "file removed and written again";
+  sleep 1;
+  is-deeply @got, [1 .. 6], "default values aren't used while the file is being replaced";
+
+  $file.unlink;
+  ok wait-for({ @got.tail == 1 }), "back to the default values when the file is removed";
+  is get-config.a, 1, "get-config after removing the file";
+
+  $file.spurt: content 7;
+  ok wait-for({ @got.tail == 7 }), "file created again";
+}
+
+# :watch without :file
+{
+  my $file = $dir.add: "default.rakuconfig";
+  $file.spurt: content 1;
+  single-config-run :$file;
+  my @got;
+  (config-run :$file).tap: {;};
+  (config-run :watch).tap: { @got.push: .a };
+  $file.spurt: content 2;
+  ok wait-for({ @got.tail == 2 }), "watches the current file";
+}
+
+done-testing

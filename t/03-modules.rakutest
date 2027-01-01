@@ -1,0 +1,14 @@
+use Test;
+use lib $?FILE.IO.parent.add("lib").Str;
+use UsesServer;
+use AlsoUsesServer;
+use UsesOther;
+
+# This file doesn't use the configuration modules directly, and there are two of them
+
+is server-from-code('use ServerConfig; config { .a = 3 }').b, 6, "configuration used only inside of a module";
+is other-from-code('use OtherConfig; config { .name = "bla" }').name, "bla", "a second configuration class";
+is current-server.a, 3, "each class has its own configuration";
+is current-server-again.a, 3, "modules share the same configuration";
+
+done-testing

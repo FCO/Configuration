@@ -8,31 +8,47 @@ class Configuration {
   has         &.block;
   has Any:U   $.root   is required;
   has Any     $.current;
-  has Supply  $.supply = Supplier.new.Supply;
+  has Supply  $.supply;
+  has Supplier $.notifier = Supplier.new;
+  has Bool    $.running = False;
 
   submethod TWEAK(|) {
       $!watch = $!file if $!file && $!watch ~~ Bool && $!watch;
-      unless $!root ~~ Configuration::Node {
-          $!root.^add_role: Configuration::Node;
-          $!root.^compose
-      }
+      ensure-node $!root
   }
 
   method default-file {
-      return with &!block;
-      for [
+      my @candidates = [
         $*PROGRAM-NAME,
-        "{ %*ENV<HOME> }/{ $*PROGRAM-NAME.IO.basename }",
+        |( "{ $_ }/{ $*PROGRAM-NAME.IO.basename }" with %*ENV<HOME> ),
         "/etc/{ $*PROGRAM-NAME.IO.basename }",
-      ].map: *.IO.extension("rakuconfig") -> IO() $_ {
-        .return if :f
-      }
-      die "Not found any of these files: "
+      ].map: *.IO.extension("rakuconfig");
+
+      # When there is no file at all, conf-from-file falls back to the default values
+      @candidates.first(*.f) // @candidates.head
   }
+
+  # Watching the file itself doesn't work if it doesn't exist yet and stops working when
+  # it's replaced by another one (the way many editors save files), so watch its directory.
+  multi watch-changes(IO::Path $path where { !.d && !.l && .parent.d }) {
+      my $name = $path.basename;
+      supply {
+          whenever $path.parent.watch.grep(*.path.IO.basename eq $name) -> $change {
+              if $path.f {
+                  emit $change
+              } else {
+                  # Some editors remove the file before writing it again, so give it some
+                  # time to come back before loading the default values
+                  whenever Promise.in(.5) { emit $change }
+              }
+          }
+      }
+  }
+  multi watch-changes($path) { $path.watch }
 
   method supply-list {
       |(
-          ( .watch     with $!watch  ),
+          ( watch-changes($_ ~~ Str ?? .IO !! $_) with $!watch ~~ Bool ?? Nil !! $!watch ),
           ( signal($_) with $!signal ),
       )
   }
@@ -86,12 +102,28 @@ class Configuration {
       self.conf-from-string($code)
   }
 
+  multi method single-run(Str :$code!) is hidden-from-backtrace {
+      self.conf-from-string($code)
+  }
+
   multi method single-run is hidden-from-backtrace {
       return .() with &!block;
       self.conf-from-file with $!file;
   }
 
+  # Value of the last loaded configuration. A block set by set-config is only
+  # executed when its value is needed.
+  method current-or-load is hidden-from-backtrace {
+      $!current //= self.single-run if &!block;
+      $!current
+  }
+
+  method load(|c) is hidden-from-backtrace {
+      $!current = self.single-run: |c
+  }
+
   multi method run is hidden-from-backtrace {
+      $!running = True;
       $!supply = Supply.merge(Supply.from-list([True]), |self.supply-list)
         .map({
             CATCH {
@@ -107,7 +139,10 @@ class Configuration {
         })
         .grep(*.defined)
         .squish
-        .do: { $!current = $_ }
+        .do: {
+            $!current = $_;
+            $!notifier.emit: $_;
+        }
   }
 
   proto single-config-run(Any:U, |) is export is hidden-from-backtrace {*}
@@ -128,25 +163,40 @@ class Configuration {
       ::?CLASS.new(:$root).generate-config
   }
 
-  multi get-supply($obj) {$obj.supply}
+  # Before config-run is called there is nothing to tap yet, so use the notifier,
+  # that will emit as soon as the configuration is loaded.
+  multi get-supply($obj) { $obj.supply // $obj.notifier.Supply.squish }
   multi get-supply($obj, &selector) {
-      $obj.supply.map(&selector).squish
+      get-supply($obj).map(&selector).squish: :as(&value-id)
+  }
+
+  # There is one object for each configuration class. It's created on demand because
+  # EXPORT isn't executed again when the module using the configuration is precompiled.
+  sub config-object(Any:U $root) is rw {
+      PROCESS::<$CONFIG-OBJECTS> //= %();
+      my $objects := PROCESS::<$CONFIG-OBJECTS>;
+      my $key      = type-id $root;
+      $objects{$key} //= ::?CLASS.new: :$root;
+      $objects{$key}
   }
 
   method generate-exports(Any:U $root) {
-      PROCESS::<$CONFIG-OBJECT> //= ::?CLASS.new(:$root);
+      my $object = config-object $root;
 
       Map.new:
           '&set-config' => -> &block {
-              $*CONFIG-OBJECT = ::?CLASS.new( :$root, :&block )
+              config-object($root) = ::?CLASS.new:
+                  :$root, :&block, :notifier(config-object($root).notifier)
           },
-          '&single-config-run' => -> :$file, :$code, :&block {
-              $*CONFIG-OBJECT .= clone(
+          '&single-config-run' => -> IO() :$file, :$code, :&block {
+              my $current = config-object $root;
+              my $object  = $current.clone(
                   |( file   => $_ with $file   ),
                   |( block  => $_ with &block  ),
               );
-              $*CONFIG-OBJECT.single-run:
-                  |( $code with $code ),
+              # Do not replace the object being updated by config-run
+              config-object($root) = $object unless $current.running;
+              $object.load: |( $_ with $code );
           },
           '&config-run'        => ->
               IO()     :$file,
@@ -154,33 +204,39 @@ class Configuration {
               Signal() :$signal,
                        :&block,
           {
-              $watch = $watch
-                  ?? $file
-                  !! Nil
-                  if $watch ~~ Bool;
+              my $current = config-object $root;
+              $watch = $file // $current.file if $watch ~~ Bool:D && $watch;
 
-              $*CONFIG-OBJECT .= clone(
-                  |( file   => $_ with $file   ),
-                  |( watch  => $_ with $watch  ),
-                  |( signal => $_ with $signal ),
-                  |( block  => $_ with &block  ),
+              my $object = $current.clone(
+                  |( file    => $_ with $file   ),
+                  |( watch   => $_ with $watch  ),
+                  |( signal  => $_ with $signal ),
+                  |( block   => $_ with &block  ),
+                  # Errors should only be ignored if config-run has already loaded something
+                  |( current => Any unless $current.running ),
               );
-              $*CONFIG-OBJECT.run
+              config-object($root) = $object;
+              $object.run
           },
-          '&config-supply'     => -> &selector? { $*CONFIG-OBJECT.&get-supply: |($_ with &selector) },
-          '&get-config'        => { $*CONFIG-OBJECT.current },
-          '&config'            => $*CONFIG-OBJECT.generate-config,
+          '&config-supply'     => -> &selector? { config-object($root).&get-supply: |($_ with &selector) },
+          '&get-config'        => { config-object($root).current-or-load },
+          '&config'            => $object.generate-config,
           'ConfigClass'        => generate-builder-class($root),
           |get-nodes($root),
       ;
   }
 }
 
+use Configuration::Utils;
+
 sub generate-exports($root) is export {
   Configuration.generate-exports: $root
 }
 
 multi EXPORT($node) {
+    # Has to be done while the module that declares the class is being compiled. Otherwise
+    # each module using it would change the class and they couldn't be loaded together.
+    ensure-node $node;
     Map.new:
         "Configuration" => Configuration,
         "Configuration::Node" => Configuration::Node,
