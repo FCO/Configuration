@@ -1,6 +1,18 @@
 Revision history for Configuration
 
 {{$NEXT}}
+    - Fix loading more than one module that uses the same configuration
+    - Fix using a configuration only from inside of a module
+    - Accept more than one configuration class on the same program
+    - Find the default file on home and /etc, and use default values if there is none
+    - Fix reading and changing default values on the config block
+    - Fix changing lists and hashes after assigning to them on the config block
+    - Fix infinite loop with classes that refer to themselves
+    - Do not emit when lists and hashes did not change
+    - Fix :watch without :file, with a missing file and with replaced files
+    - Fix get-config after set-config and after single-config-run
+    - Make config-supply work when called before config-run
+    - Make single-run accept :code
 
 0.0.11  2024-02-11T05:58:38Z
     - Enable tests with sef-config()

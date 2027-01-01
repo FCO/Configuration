@@ -1,0 +1,43 @@
+use Test;
+use Configuration;
+
+class Conf does Configuration::Node {
+  has Int   $.a = 1;
+  has Int   $.b = $!a * 2;
+  has Int   @.array = 1, 2;
+  has       %.hash;
+  has       %.by-int{Int};
+  has       $.needed is required;
+}
+
+my &config = generate-config Conf;
+
+is config({ .needed = 1; .a = .b + 1 }).a, 3, "default value can be read";
+is config({ .needed = 1; .b; .a = 5 }).b, 10, "reading a value does not freeze it";
+is config({ .a += 1; .needed = 1 }).a, 2, "default can be read before setting a required value";
+is-deeply config({ .needed = 1; .array.push: 3 }).array.List, (1, 2, 3), "push keeps the default values";
+is-deeply config({ .needed = 1; .array = 5, 6; .array.push: 7 }).array.List, (5, 6, 7), "push after assigning";
+is-deeply config({ .needed = 1; .hash = :1x; .hash<y> = 2 }).hash, { :1x, :2y }, "add key after assigning";
+is config({ .needed = 1; .by-int{42} = "bla" }).by-int{42}, "bla", "typed keys";
+is config({ .needed = 1 }).by-int.elems, 0, "nothing leaks to the next configuration";
+
+my $gist;
+config { .needed = 1; $gist = .gist };
+is $gist, "(ConfBuilder)", "builder's gist";
+
+cmp-ok Conf.new(:1needed, :hash{ :1x, :2y }), "===", Conf.new(:1needed, :hash{ :2y, :1x }), "same content, same value";
+nok Conf.new(:1needed, :array[1, 2]) === Conf.new(:1needed, :array[2, 1]), "different content, different value";
+
+my $one = do { my class Same does Configuration::Node { has $.x }; Same };
+my $two = do { my class Same does Configuration::Node { has $.y }; Same };
+generate-config($one)({ .x = 1 });
+is generate-config($two)({ .y = 2 }).y, 2, "different classes with the same name";
+
+class Tree does Configuration::Node { has Tree $.child; has $.value }
+ok generate-exports(Tree)<TreeBuilder>:exists, "self referencing class";
+is generate-config(Tree)({ .value = 1; .child: { .value = 2 } }).child.value, 2, "self referencing value";
+
+is Configuration.new(:root(Tree), :file<not-there>).single-run(:code<42>), 42, "single-run with :code";
+is (await Configuration.new(:root(Tree), :file<not-there>, :!watch).run).value, Any, ":!watch";
+
+done-testing
