@@ -32,7 +32,17 @@ class Configuration {
   # it's replaced by another one (the way many editors save files), so watch its directory.
   multi watch-changes(IO::Path $path where { !.d && !.l && .parent.d }) {
       my $name = $path.basename;
-      $path.parent.watch.grep: { .path.IO.basename eq $name && $path.f }
+      supply {
+          whenever $path.parent.watch.grep(*.path.IO.basename eq $name) -> $change {
+              if $path.f {
+                  emit $change
+              } else {
+                  # Some editors remove the file before writing it again, so give it some
+                  # time to come back before loading the default values
+                  whenever Promise.in(.5) { emit $change }
+              }
+          }
+      }
   }
   multi watch-changes($path) { $path.watch }
 

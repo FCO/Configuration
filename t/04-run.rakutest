@@ -71,6 +71,20 @@ sub wait-for(&cond) { for ^100 { return True if cond; sleep .1 }; False }
   is-deeply @got, [1 .. 5], "emits only when something changes";
   is-deeply @early, [1 .. 5], "config-supply called before config-run";
   is @hosts.elems, 1, "config-supply doesn't emit for a list that didn't change";
+
+  $file.unlink;
+  sleep .1;
+  $file.spurt: content 6;
+  ok wait-for({ @got.tail == 6 }), "file removed and written again";
+  sleep 1;
+  is-deeply @got, [1 .. 6], "default values aren't used while the file is being replaced";
+
+  $file.unlink;
+  ok wait-for({ @got.tail == 1 }), "back to the default values when the file is removed";
+  is get-config.a, 1, "get-config after removing the file";
+
+  $file.spurt: content 7;
+  ok wait-for({ @got.tail == 7 }), "file created again";
 }
 
 # :watch without :file

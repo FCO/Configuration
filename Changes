@@ -10,6 +10,7 @@ Revision history for Configuration
     - Fix infinite loop with classes that refer to themselves
     - Do not emit when lists and hashes did not change
     - Fix :watch without :file, with a missing file and with replaced files
+    - Use default values when the watched file is removed, but not while it's being replaced
     - Fix get-config after set-config and after single-config-run
     - Make config-supply work when called before config-run
     - Make single-run accept :code
